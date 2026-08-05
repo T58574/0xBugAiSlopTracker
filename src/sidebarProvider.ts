@@ -7,13 +7,17 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
   private _view?: vscode.WebviewView;
   private _scanner: SlopScanner;
   private _lastResult?: SlopScanResult;
-  private _isScanning: boolean = false;
+  private _currentTargetDir: string = '';
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
     scanner: SlopScanner
   ) {
     this._scanner = scanner;
+    // Set initial target folder to first workspace folder if open
+    if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
+      this._currentTargetDir = vscode.workspace.workspaceFolders[0].uri.fsPath;
+    }
   }
 
   public resolveWebviewView(
@@ -30,13 +34,33 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
 
     webviewView.webview.html = this._getHtmlForWebview(webviewView.webview);
 
+    // Send initial workspace folders to webview
+    this.sendWorkspaceFoldersToWebview();
+
     webviewView.webview.onDidReceiveMessage(async (data) => {
       switch (data.type) {
+        case 'selectFolder': {
+          await this.promptUserForFolder();
+          break;
+        }
+        case 'changeTargetDir': {
+          if (data.dir) {
+            this._currentTargetDir = data.dir;
+            this.sendStateToWebview({ targetDir: this._currentTargetDir });
+          }
+          break;
+        }
         case 'triggerScan': {
+          if (data.targetDir) {
+            this._currentTargetDir = data.targetDir;
+          }
           await this.executeScan();
           break;
         }
         case 'triggerFix': {
+          if (data.targetDir) {
+            this._currentTargetDir = data.targetDir;
+          }
           await this.executeFix();
           break;
         }
@@ -55,35 +79,56 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
       }
     });
 
-    // Auto load last result if available
     if (this._lastResult) {
       this.sendResultToWebview(this._lastResult);
     }
   }
 
+  public async promptUserForFolder() {
+    const options: vscode.OpenDialogOptions = {
+      canSelectFiles: false,
+      canSelectFolders: true,
+      canSelectMany: false,
+      openLabel: 'Выбрать папку для сканирования',
+      title: 'Выберите папку проекта'
+    };
+
+    const folderUri = await vscode.window.showOpenDialog(options);
+    if (folderUri && folderUri.length > 0) {
+      this._currentTargetDir = folderUri[0].fsPath;
+      this.sendWorkspaceFoldersToWebview();
+      vscode.window.showInformationMessage(`Целевая папка выбрана: ${this._currentTargetDir}`);
+    }
+  }
+
   public async executeScan() {
-    const workspaceFolders = vscode.workspace.workspaceFolders;
-    if (!workspaceFolders || workspaceFolders.length === 0) {
-      vscode.window.showWarningMessage('0x AI Slop: Откройте папку проекта для сканирования.');
+    if (!this._currentTargetDir) {
+      if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
+        this._currentTargetDir = vscode.workspace.workspaceFolders[0].uri.fsPath;
+      } else {
+        await this.promptUserForFolder();
+      }
+    }
+
+    if (!this._currentTargetDir) {
+      vscode.window.showWarningMessage('0x AI Slop: Пожалуйста, выберите папку для сканирования.');
       return;
     }
 
-    const rootPath = workspaceFolders[0].uri.fsPath;
-    this._isScanning = true;
-    this.sendStateToWebview('scanning');
+    this.sendStateToWebview({ status: 'scanning', targetDir: this._currentTargetDir });
 
     vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
-        title: '0x AI Slop: Проверка кода на AI Slop...',
+        title: `0x AI Slop: Проверка проекта...`,
         cancellable: false
       },
       async (progress) => {
         try {
-          const result = await this._scanner.runScan(rootPath, (msg) => progress.report({ message: msg }));
+          const result = await this._scanner.runScan(this._currentTargetDir, (msg) => progress.report({ message: msg }));
           this._lastResult = result;
           this.sendResultToWebview(result);
-          
+
           if (result.totalIssues === 0) {
             vscode.window.showInformationMessage(`0x AI Slop: Чистый код! Качество ${result.score}/100.`);
           } else {
@@ -91,28 +136,24 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
           }
         } catch (err: any) {
           vscode.window.showErrorMessage(`Ошибка сканирования: ${err.message || err}`);
-          this.sendStateToWebview('idle');
-        } finally {
-          this._isScanning = false;
+          this.sendStateToWebview({ status: 'idle', targetDir: this._currentTargetDir });
         }
       }
     );
   }
 
   public async executeFix() {
-    const workspaceFolders = vscode.workspace.workspaceFolders;
-    if (!workspaceFolders || workspaceFolders.length === 0) return;
+    if (!this._currentTargetDir) return;
 
-    const rootPath = workspaceFolders[0].uri.fsPath;
-    this.sendStateToWebview('fixing');
+    this.sendStateToWebview({ status: 'fixing', targetDir: this._currentTargetDir });
 
-    const fixRes = await this._scanner.runFix(rootPath);
+    const fixRes = await this._scanner.runFix(this._currentTargetDir);
     if (fixRes.success) {
       vscode.window.showInformationMessage('0x AI Slop: Авто-исправления применены! Запуск повторной проверки...');
       await this.executeScan();
     } else {
       vscode.window.showErrorMessage(`0x AI Slop Авто-фикс: ${fixRes.message}`);
-      this.sendStateToWebview('idle');
+      this.sendStateToWebview({ status: 'idle', targetDir: this._currentTargetDir });
     }
   }
 
@@ -125,20 +166,37 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
         editor.selection = new vscode.Selection(range.start, range.end);
         editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
       });
+    }, err => {
+      vscode.window.showErrorMessage(`Не удалось открыть файл: ${filePath}`);
     });
   }
 
   private copyAiPromptForIssue(issue: SlopIssue) {
-    const relPath = vscode.workspace.workspaceFolders ? path.relative(vscode.workspace.workspaceFolders[0].uri.fsPath, issue.file) : issue.file;
     const prompt = `Пожалуйста, исправи проблему AI Slop в проекте:\n\n` +
-      `- Файл: \`${relPath}\` (строка ${issue.line})\n` +
-      `- Правило: \`${issue.rule}\`\n` +
+      `- Файл: \`${issue.relFile || issue.file}\` (строка ${issue.line})\n` +
+      `- Правило: \`${issue.rule}\` (${issue.category})\n` +
       `- Описание: ${issue.message}\n` +
-      (issue.snippet ? `- Фрагмент кода: \`\`\`\n${issue.snippet}\n\`\`\`\n` : '') +
-      `Сделай код чистым, убереги от избыточных комментариев, swallowed exceptions и прочего AI Slop.`;
+      (issue.help ? `- Рекомендация: ${issue.help}\n` : '') +
+      (issue.detail ? `- Детали: ${issue.detail}\n` : '') +
+      `Сделай код чистым, убери избыточные комментарии, проглоченные исключения и прочий AI Slop.`;
 
     vscode.env.clipboard.writeText(prompt);
     vscode.window.showInformationMessage('📋 AI Промпт скопирован в буфер обмена!');
+  }
+
+  private sendWorkspaceFoldersToWebview() {
+    if (this._view) {
+      const folders = (vscode.workspace.workspaceFolders || []).map(f => ({
+        name: f.name,
+        path: f.uri.fsPath
+      }));
+
+      this._view.webview.postMessage({
+        type: 'updateFolders',
+        folders,
+        currentTargetDir: this._currentTargetDir
+      });
+    }
   }
 
   private sendResultToWebview(result: SlopScanResult) {
@@ -150,11 +208,11 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private sendStateToWebview(state: 'idle' | 'scanning' | 'fixing') {
+  private sendStateToWebview(stateObj: { status?: 'idle' | 'scanning' | 'fixing'; targetDir?: string }) {
     if (this._view) {
       this._view.webview.postMessage({
         type: 'updateState',
-        state
+        ...stateObj
       });
     }
   }
@@ -168,17 +226,26 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
   <title>AI Slop Inspector</title>
   <style>
     :root {
-      --bg-primary: var(--vscode-sideBar-background, #1e1e2e);
-      --bg-card: var(--vscode-editor-background, #181825);
-      --text-main: var(--vscode-foreground, #cdd6f4);
-      --text-muted: var(--vscode-descriptionForeground, #a6adc8);
-      --accent: var(--vscode-button-background, #89b4fa);
-      --accent-hover: var(--vscode-button-hoverBackground, #b4befe);
-      --border-color: var(--vscode-widget-border, #313244);
-      --error-color: #f38ba8;
-      --warn-color: #f9e2af;
-      --success-color: #a6e3a1;
-      --font-family: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif);
+      --bg-main: var(--vscode-sideBar-background, #1e1e1e);
+      --bg-card: var(--vscode-editor-background, #252526);
+      --text-main: var(--vscode-foreground, #cccccc);
+      --text-muted: var(--vscode-descriptionForeground, #cccccc80);
+      --btn-bg: var(--vscode-button-background, #0e639c);
+      --btn-fg: var(--vscode-button-foreground, #ffffff);
+      --btn-hover: var(--vscode-button-hoverBackground, #1177bb);
+      --btn-sec-bg: var(--vscode-button-secondaryBackground, #3a3d41);
+      --btn-sec-fg: var(--vscode-button-secondaryForeground, #ffffff);
+      --btn-sec-hover: var(--vscode-button-secondaryHoverBackground, #45494e);
+      --border: var(--vscode-widget-border, #454545);
+      --input-bg: var(--vscode-input-background, #3c3c3c);
+      --input-fg: var(--vscode-input-foreground, #cccccc);
+      --input-border: var(--vscode-input-border, #3c3c3c);
+      --badge-bg: var(--vscode-badge-background, #4d4d4d);
+      --badge-fg: var(--vscode-badge-foreground, #ffffff);
+      --err-fg: var(--vscode-editorError-foreground, #f48771);
+      --warn-fg: var(--vscode-editorWarning-foreground, #cca700);
+      --info-fg: var(--vscode-editorInfo-foreground, #75beff);
+      --font-family: var(--vscode-font-family, sans-serif);
     }
 
     * {
@@ -189,215 +256,218 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
     }
 
     body {
-      background-color: var(--bg-primary);
+      background-color: var(--bg-main);
       color: var(--text-main);
-      padding: 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-      font-size: 13px;
-    }
-
-    /* Main Header & One-Click Button */
-    .header {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-
-    .title-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-
-    .title-row h2 {
-      font-size: 15px;
-      font-weight: 700;
-      background: linear-gradient(135deg, #a6e3a1 0%, #89b4fa 50%, #cba6f7 100%);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .scan-btn {
-      width: 100%;
-      padding: 10px 14px;
-      border: none;
-      border-radius: 8px;
-      background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 50%, #d946ef 100%);
-      color: #ffffff;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      box-shadow: 0 4px 14px rgba(139, 92, 246, 0.35);
-      transition: all 0.2s ease;
-    }
-
-    .scan-btn:hover {
-      transform: translateY(-1px);
-      box-shadow: 0 6px 20px rgba(139, 92, 246, 0.5);
-      opacity: 0.95;
-    }
-
-    .scan-btn:active {
-      transform: translateY(0);
-    }
-
-    .scan-btn.scanning {
-      background: #45475a;
-      cursor: not-allowed;
-      box-shadow: none;
-    }
-
-    /* Score Gauge Card */
-    .score-card {
-      background: var(--bg-card);
-      border: 1px solid var(--border-color);
-      border-radius: 10px;
-      padding: 14px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
-
-    .score-ring {
-      position: relative;
-      width: 64px;
-      height: 64px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-
-    .score-value {
-      font-size: 18px;
-      font-weight: 800;
-    }
-
-    .score-details {
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-
-    .score-status {
-      font-weight: 600;
-      font-size: 13px;
-    }
-
-    .stats-row {
-      display: flex;
-      gap: 12px;
-      font-size: 11px;
-      color: var(--text-muted);
-      margin-top: 2px;
-    }
-
-    .stat-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-    }
-
-    .dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-    }
-
-    .dot.error { background-color: var(--error-color); }
-    .dot.warn { background-color: var(--warn-color); }
-    .dot.success { background-color: var(--success-color); }
-
-    /* Filters & Controls */
-    .controls-bar {
-      display: flex;
-      gap: 6px;
-    }
-
-    .filter-btn {
-      flex: 1;
-      padding: 5px 8px;
-      border: 1px solid var(--border-color);
-      background: transparent;
-      color: var(--text-muted);
-      border-radius: 6px;
-      font-size: 11px;
-      cursor: pointer;
-      text-align: center;
-    }
-
-    .filter-btn.active {
-      background: var(--border-color);
-      color: var(--text-main);
-      font-weight: 600;
-    }
-
-    /* Bug Tracker Issue List */
-    .issues-container {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      max-height: 420px;
-      overflow-y: auto;
-      padding-right: 2px;
-    }
-
-    .issue-card {
-      background: var(--bg-card);
-      border: 1px solid var(--border-color);
-      border-radius: 8px;
       padding: 10px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
-      transition: border-color 0.2s;
+      gap: 10px;
+      font-size: 12px;
     }
 
-    .issue-card:hover {
-      border-color: var(--accent);
-    }
-
-    .issue-header {
+    .section {
       display: flex;
-      align-items: center;
-      justify-content: space-between;
+      flex-direction: column;
       gap: 6px;
     }
 
-    .issue-rule {
-      font-size: 10px;
-      font-weight: 700;
-      padding: 2px 6px;
-      border-radius: 4px;
+    .section-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
       text-transform: uppercase;
       letter-spacing: 0.5px;
     }
 
-    .issue-rule.error {
-      background: rgba(243, 139, 168, 0.15);
-      color: var(--error-color);
-      border: 1px solid rgba(243, 139, 168, 0.3);
+    /* Target Directory Selector */
+    .dir-picker {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px;
     }
 
-    .issue-rule.warning {
-      background: rgba(249, 226, 175, 0.15);
-      color: var(--warn-color);
-      border: 1px solid rgba(249, 226, 175, 0.3);
-    }
-
-    .issue-location {
+    .dir-select {
+      width: 100%;
+      padding: 5px;
+      background: var(--input-bg);
+      color: var(--input-fg);
+      border: 1px solid var(--input-border);
+      border-radius: 2px;
       font-size: 11px;
-      color: var(--accent);
+      outline: none;
+    }
+
+    .dir-btn-row {
+      display: flex;
+      gap: 6px;
+    }
+
+    .btn-secondary {
+      flex: 1;
+      padding: 5px 8px;
+      background: var(--btn-sec-bg);
+      color: var(--btn-sec-fg);
+      border: none;
+      border-radius: 2px;
+      cursor: pointer;
+      font-size: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+    }
+
+    .btn-secondary:hover {
+      background: var(--btn-sec-hover);
+    }
+
+    /* Main Scan Button */
+    .btn-primary {
+      width: 100%;
+      padding: 8px 12px;
+      background: var(--btn-bg);
+      color: var(--btn-fg);
+      border: none;
+      border-radius: 2px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .btn-primary:hover {
+      background: var(--btn-hover);
+    }
+
+    .btn-primary.disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    /* Score & Summary Card */
+    .summary-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .score-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .score-badge {
+      font-size: 16px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 12px;
+      background: var(--badge-bg);
+      color: var(--badge-fg);
+    }
+
+    .score-label {
+      font-weight: 600;
+      font-size: 12px;
+    }
+
+    .stats-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+      border-top: 1px solid var(--border);
+      padding-top: 6px;
+    }
+
+    .stat-item {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .stat-err { color: var(--err-fg); font-weight: 600; }
+    .stat-warn { color: var(--warn-fg); font-weight: 600; }
+    .stat-info { color: var(--info-fg); font-weight: 600; }
+
+    /* Filter Tabs */
+    .tabs-bar {
+      display: flex;
+      gap: 4px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 4px;
+    }
+
+    .tab-btn {
+      padding: 4px 8px;
+      background: transparent;
+      color: var(--text-muted);
+      border: none;
+      font-size: 11px;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+    }
+
+    .tab-btn.active {
+      color: var(--text-main);
+      font-weight: 600;
+      border-bottom-color: var(--btn-bg);
+    }
+
+    /* Issues List */
+    .issues-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 380px;
+      overflow-y: auto;
+    }
+
+    .issue-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .issue-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+    }
+
+    .issue-tag {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 2px;
+      background: var(--badge-bg);
+      color: var(--badge-fg);
+    }
+
+    .issue-tag.error { color: var(--err-fg); }
+    .issue-tag.warning { color: var(--warn-fg); }
+    .issue-tag.info { color: var(--info-fg); }
+
+    .issue-path {
+      font-size: 11px;
+      color: var(--btn-hover);
       cursor: pointer;
       text-decoration: underline;
       white-space: nowrap;
@@ -407,213 +477,267 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
     }
 
     .issue-msg {
-      font-size: 12px;
+      font-size: 11px;
       color: var(--text-main);
-      line-height: 1.4;
+      line-height: 1.3;
+    }
+
+    .issue-help {
+      font-size: 10px;
+      color: var(--text-muted);
+      font-style: italic;
     }
 
     .issue-actions {
       display: flex;
-      gap: 6px;
+      gap: 4px;
       margin-top: 4px;
     }
 
-    .action-btn {
-      padding: 4px 8px;
-      font-size: 10px;
-      border-radius: 4px;
-      border: 1px solid var(--border-color);
-      background: transparent;
-      color: var(--text-muted);
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      gap: 4px;
-    }
-
-    .action-btn:hover {
-      background: var(--border-color);
-      color: var(--text-main);
-    }
-
-    .empty-state {
+    .empty-box {
       text-align: center;
-      padding: 30px 10px;
+      padding: 24px 8px;
       color: var(--text-muted);
+      font-size: 11px;
+    }
+
+    .raw-output {
+      display: none;
+      background: var(--input-bg);
+      color: var(--input-fg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px;
+      font-family: monospace;
+      font-size: 10px;
+      max-height: 200px;
+      overflow: auto;
+      white-space: pre-wrap;
+    }
+
+    .footer-actions {
       display: flex;
       flex-direction: column;
-      align-items: center;
-      gap: 10px;
-    }
-
-    .empty-icon {
-      font-size: 32px;
-    }
-
-    /* Footer Fix All */
-    .footer-bar {
-      display: flex;
-      gap: 8px;
+      gap: 4px;
       margin-top: 4px;
-    }
-
-    .fix-btn {
-      flex: 1;
-      padding: 8px;
-      border-radius: 6px;
-      border: 1px solid #a855f7;
-      background: rgba(168, 85, 247, 0.1);
-      color: #c084fc;
-      font-weight: 600;
-      font-size: 11px;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-    }
-
-    .fix-btn:hover {
-      background: rgba(168, 85, 247, 0.25);
     }
   </style>
 </head>
 <body>
 
-  <div class="header">
-    <div class="title-row">
-      <h2>🛡️ 0x AI Slop Tracker</h2>
-    </div>
-    <button id="scanBtn" class="scan-btn">
-      <span>⚡ Сканировать Проект (1-Click)</span>
-    </button>
-  </div>
-
-  <div class="score-card" id="scoreCard" style="display: none;">
-    <div class="score-ring">
-      <div class="score-value" id="scoreValue">100</div>
-    </div>
-    <div class="score-details">
-      <div class="score-status" id="scoreStatus">Код чисто!</div>
-      <div class="stats-row">
-        <span class="stat-badge"><i class="dot error"></i> <span id="errCount">0</span> Ошибок</span>
-        <span class="stat-badge"><i class="dot warn"></i> <span id="warnCount">0</span> Варнингов</span>
+  <!-- Directory / Project Selector Section -->
+  <div class="section">
+    <div class="section-title">🎯 Проект для проверки</div>
+    <div class="dir-picker">
+      <select id="dirSelect" class="dir-select">
+        <option value="">Выберите папку...</option>
+      </select>
+      <div class="dir-btn-row">
+        <button id="browseBtn" class="btn-secondary">
+          <span>📂 Выбрать другую папку</span>
+        </button>
       </div>
     </div>
   </div>
 
-  <div class="controls-bar" id="controlsBar" style="display: none;">
-    <button class="filter-btn active" onclick="filterIssues('all')">Все (<span id="allTabCount">0</span>)</button>
-    <button class="filter-btn" onclick="filterIssues('error')">Ошибки (<span id="errTabCount">0</span>)</button>
-    <button class="filter-btn" onclick="filterIssues('warning')">Варнинги (<span id="warnTabCount">0</span>)</button>
-  </div>
+  <!-- Primary Scan Action -->
+  <button id="scanBtn" class="btn-primary">
+    <span>⚡ Сканировать Проект</span>
+  </button>
 
-  <div class="issues-container" id="issuesList">
-    <div class="empty-state">
-      <div class="empty-icon">🔍</div>
-      <div>Нажмите «Сканировать Проект», чтобы запустить инспектор AI Slop.</div>
+  <!-- Summary Card -->
+  <div id="summaryCard" class="summary-card" style="display: none;">
+    <div class="score-row">
+      <div class="score-label" id="scoreLabel">Оценка качества</div>
+      <div class="score-badge" id="scoreBadge">100</div>
+    </div>
+    <div class="stats-row">
+      <div class="stat-item"><span class="stat-err" id="errCnt">0</span> ошиб.</div>
+      <div class="stat-item"><span class="stat-warn" id="warnCnt">0</span> варн.</div>
+      <div class="stat-item"><span class="stat-info" id="infoCnt">0</span> инфо</div>
+      <div class="stat-item">📁 <span id="filesCnt">0</span> файлов</div>
+      <div class="stat-item" id="elapsedItem">⏱️ <span id="elapsedVal"></span></div>
     </div>
   </div>
 
-  <div class="footer-bar" id="footerBar" style="display: none;">
-    <button id="fixAllBtn" class="fix-btn">
+  <!-- Filter Tabs -->
+  <div id="tabsBar" class="tabs-bar" style="display: none;">
+    <button class="tab-btn active" onclick="setFilter('all')">Все (<span id="tabAll">0</span>)</button>
+    <button class="tab-btn" onclick="setFilter('error')">Ошибки (<span id="tabErr">0</span>)</button>
+    <button class="tab-btn" onclick="setFilter('warning')">Варнинги (<span id="tabWarn">0</span>)</button>
+    <button class="tab-btn" onclick="setFilter('info')">Инфо (<span id="tabInfo">0</span>)</button>
+  </div>
+
+  <!-- Issues List -->
+  <div id="issuesList" class="issues-list">
+    <div class="empty-box">
+      Выберите директорию проекта и нажмите «Сканировать Проект».
+    </div>
+  </div>
+
+  <!-- Footer Actions -->
+  <div id="footerActions" class="footer-actions" style="display: none;">
+    <button id="fixBtn" class="btn-secondary">
       <span>🪄 Авто-исправление (npx aislop --fix)</span>
     </button>
+    <button id="toggleRawBtn" class="btn-secondary" onclick="toggleRawOutput()">
+      <span>📋 Показать логи CLI (Raw Log)</span>
+    </button>
+    <pre id="rawOutput" class="raw-output"></pre>
   </div>
 
   <script>
     const vscode = acquireVsCodeApi();
-    let currentIssues = [];
+    let currentResult = null;
     let currentFilter = 'all';
+    let availableFolders = [];
+    let selectedDir = '';
 
-    document.getElementById('scanBtn').addEventListener('click', () => {
-      vscode.postMessage({ type: 'triggerScan' });
+    document.getElementById('browseBtn').addEventListener('click', () => {
+      vscode.postMessage({ type: 'selectFolder' });
     });
 
-    document.getElementById('fixAllBtn').addEventListener('click', () => {
-      vscode.postMessage({ type: 'triggerFix' });
+    document.getElementById('dirSelect').addEventListener('change', (e) => {
+      selectedDir = e.target.value;
+      vscode.postMessage({ type: 'changeTargetDir', dir: selectedDir });
+    });
+
+    document.getElementById('scanBtn').addEventListener('click', () => {
+      vscode.postMessage({ type: 'triggerScan', targetDir: selectedDir });
+    });
+
+    document.getElementById('fixBtn').addEventListener('click', () => {
+      vscode.postMessage({ type: 'triggerFix', targetDir: selectedDir });
     });
 
     window.addEventListener('message', event => {
-      const message = event.data;
-      switch (message.type) {
+      const msg = event.data;
+      switch (msg.type) {
+        case 'updateFolders':
+          availableFolders = msg.folders || [];
+          selectedDir = msg.currentTargetDir || (availableFolders[0] ? availableFolders[0].path : '');
+          renderFolderSelect();
+          break;
+
         case 'updateState':
-          if (message.state === 'scanning') {
+          if (msg.targetDir) {
+            selectedDir = msg.targetDir;
+            renderFolderSelect();
+          }
+          if (msg.status === 'scanning') {
             const btn = document.getElementById('scanBtn');
-            btn.classList.add('scanning');
+            btn.classList.add('disabled');
             btn.innerHTML = '<span>⏳ Сканирование...</span>';
-          } else if (message.state === 'fixing') {
-            const btn = document.getElementById('fixAllBtn');
+          } else if (msg.status === 'fixing') {
+            const btn = document.getElementById('fixBtn');
             btn.innerHTML = '<span>⏳ Исправление...</span>';
+          } else if (msg.status === 'idle') {
+            resetButtons();
           }
           break;
 
         case 'updateResult':
-          const btn = document.getElementById('scanBtn');
-          btn.classList.remove('scanning');
-          btn.innerHTML = '<span>⚡ Сканировать Проект (1-Click)</span>';
-
-          const fixBtn = document.getElementById('fixAllBtn');
-          fixBtn.innerHTML = '<span>🪄 Авто-исправление (npx aislop --fix)</span>';
-
-          renderResult(message.result);
+          resetButtons();
+          currentResult = msg.result;
+          if (currentResult && currentResult.targetDir) {
+            selectedDir = currentResult.targetDir;
+            renderFolderSelect();
+          }
+          renderResult();
           break;
       }
     });
 
-    function renderResult(result) {
-      document.getElementById('scoreCard').style.display = 'flex';
-      document.getElementById('controlsBar').style.display = 'flex';
-      document.getElementById('footerBar').style.display = 'flex';
+    function resetButtons() {
+      const btn = document.getElementById('scanBtn');
+      btn.classList.remove('disabled');
+      btn.innerHTML = '<span>⚡ Сканировать Проект</span>';
 
-      const scoreVal = document.getElementById('scoreValue');
-      scoreVal.innerText = result.score;
+      const fixBtn = document.getElementById('fixBtn');
+      fixBtn.innerHTML = '<span>🪄 Авто-исправление (npx aislop --fix)</span>';
+    }
 
-      const scoreStat = document.getElementById('scoreStatus');
-      if (result.score >= 90) {
-        scoreStat.innerText = '🟢 Отличное качество!';
-        scoreStat.style.color = 'var(--success-color)';
-      } else if (result.score >= 70) {
-        scoreStat.innerText = '🟡 Требует внимания';
-        scoreStat.style.color = 'var(--warn-color)';
+    function renderFolderSelect() {
+      const select = document.getElementById('dirSelect');
+      select.innerHTML = '';
+
+      let found = false;
+      availableFolders.forEach(f => {
+        const opt = document.createElement('option');
+        opt.value = f.path;
+        opt.innerText = f.name + ' (' + f.path + ')';
+        if (f.path === selectedDir) {
+          opt.selected = true;
+          found = true;
+        }
+        select.appendChild(opt);
+      });
+
+      if (selectedDir && !found) {
+        const customOpt = document.createElement('option');
+        customOpt.value = selectedDir;
+        customOpt.innerText = '📁 ' + selectedDir;
+        customOpt.selected = true;
+        select.appendChild(customOpt);
+      }
+    }
+
+    function renderResult() {
+      if (!currentResult) return;
+
+      document.getElementById('summaryCard').style.display = 'flex';
+      document.getElementById('tabsBar').style.display = 'flex';
+      document.getElementById('footerActions').style.display = 'flex';
+
+      document.getElementById('scoreBadge').innerText = currentResult.score;
+      document.getElementById('scoreLabel').innerText = (currentResult.label || 'Качество') + ' (' + currentResult.score + '/100)';
+
+      document.getElementById('errCnt').innerText = currentResult.errorsCount || 0;
+      document.getElementById('warnCnt').innerText = currentResult.warningsCount || 0;
+      document.getElementById('infoCnt').innerText = currentResult.infoCount || 0;
+      document.getElementById('filesCnt').innerText = currentResult.filesCount || 0;
+
+      if (currentResult.elapsed) {
+        document.getElementById('elapsedItem').style.display = 'flex';
+        document.getElementById('elapsedVal').innerText = currentResult.elapsed;
       } else {
-        scoreStat.innerText = '🔴 Много AI Slop!';
-        scoreStat.style.color = 'var(--error-color)';
+        document.getElementById('elapsedItem').style.display = 'none';
       }
 
-      document.getElementById('errCount').innerText = result.errorsCount;
-      document.getElementById('warnCount').innerText = result.warningsCount;
+      document.getElementById('tabAll').innerText = currentResult.totalIssues || 0;
+      document.getElementById('tabErr').innerText = currentResult.errorsCount || 0;
+      document.getElementById('tabWarn').innerText = currentResult.warningsCount || 0;
+      document.getElementById('tabInfo').innerText = currentResult.infoCount || 0;
 
-      document.getElementById('allTabCount').innerText = result.totalIssues;
-      document.getElementById('errTabCount').innerText = result.errorsCount;
-      document.getElementById('warnTabCount').innerText = result.warningsCount;
+      document.getElementById('rawOutput').innerText = currentResult.rawOutput || 'Нет логов.';
 
-      currentIssues = result.issues || [];
-      renderIssueList();
+      renderIssues();
     }
 
-    function filterIssues(filter) {
+    function setFilter(filter) {
       currentFilter = filter;
-      document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
       event.target.classList.add('active');
-      renderIssueList();
+      renderIssues();
     }
 
-    function renderIssueList() {
+    function renderIssues() {
       const container = document.getElementById('issuesList');
       container.innerHTML = '';
 
-      const filtered = currentIssues.filter(i => {
+      if (!currentResult || !currentResult.issues) return;
+
+      const filtered = currentResult.issues.filter(i => {
         if (currentFilter === 'error') return i.severity === 'error';
         if (currentFilter === 'warning') return i.severity === 'warning';
+        if (currentFilter === 'info') return i.severity === 'info';
         return true;
       });
 
       if (filtered.length === 0) {
         container.innerHTML = \`
-          <div class="empty-state">
-            <div class="empty-icon">🎉</div>
-            <div>Проблем не обнаружено!</div>
+          <div class="empty-box">
+            Проблем выбранной категории не обнаружено.
           </div>
         \`;
         return;
@@ -623,25 +747,38 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
         const card = document.createElement('div');
         card.className = 'issue-card';
 
-        const fileName = issue.file.split(/[\\\\/]/).pop() || issue.file;
-
         card.innerHTML = \`
-          <div class="issue-header">
-            <span class="issue-rule \${issue.severity}">\${issue.rule}</span>
-            <span class="issue-location" title="\${issue.file}">\${fileName}:\${issue.line}</span>
+          <div class="issue-top">
+            <span class="issue-tag \${issue.severity}">\${escapeHtml(issue.rule)}</span>
+            <span class="issue-path" onclick="openFile('\${escapeJs(issue.file)}', \${issue.line})" title="\${escapeHtml(issue.file)}">
+              \${escapeHtml(issue.relFile || issue.file)}:\${issue.line}
+            </span>
           </div>
-          <div class="issue-msg">\${issue.message}</div>
+          <div class="issue-msg">\${escapeHtml(issue.message)}</div>
+          \${issue.help ? \`<div class="issue-help">💡 \${escapeHtml(issue.help)}</div>\` : ''}
           <div class="issue-actions">
-            <button class="action-btn" onclick="openFile('\${escapeJs(issue.file)}', \${issue.line})">
-              📍 Перейти
+            <button class="btn-secondary" style="padding: 2px 6px; font-size: 10px;" onclick="openFile('\${escapeJs(issue.file)}', \${issue.line})">
+              📍 Перейти к коду
             </button>
-            <button class="action-btn" onclick="copyPrompt(\${escapeJs(JSON.stringify(issue))})">
-              🤖 Скопировать AI Промпт
+            <button class="btn-secondary" style="padding: 2px 6px; font-size: 10px;" onclick="copyPrompt(\${escapeJs(JSON.stringify(issue))})">
+              🤖 Скопировать Промпт
             </button>
           </div>
         \`;
         container.appendChild(card);
       });
+    }
+
+    function toggleRawOutput() {
+      const el = document.getElementById('rawOutput');
+      const btn = document.getElementById('toggleRawBtn');
+      if (el.style.display === 'block') {
+        el.style.display = 'none';
+        btn.innerText = '📋 Показать логи CLI (Raw Log)';
+      } else {
+        el.style.display = 'block';
+        btn.innerText = '📋 Скрыть логи CLI';
+      }
     }
 
     function openFile(file, line) {
@@ -652,8 +789,16 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
       vscode.postMessage({ type: 'copyAiPrompt', issue });
     }
 
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
     function escapeJs(str) {
-      return String(str).replace(/'/g, "\\\\'");
+      return String(str || '').replace(/'/g, "\\\\'");
     }
   </script>
 </body>

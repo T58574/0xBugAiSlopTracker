@@ -5,24 +5,33 @@ import * as path from 'path';
 export interface SlopIssue {
   id: string;
   file: string;
+  relFile: string;
   line: number;
-  column?: number;
-  endLine?: number;
-  endColumn?: number;
+  column: number;
   rule: string;
+  engine: string;
+  category: string;
   message: string;
+  help?: string;
+  detail?: string;
   severity: 'error' | 'warning' | 'info';
+  fixable: boolean;
   snippet?: string;
 }
 
 export interface SlopScanResult {
   score: number;
+  label?: string;
   passed: boolean;
   totalIssues: number;
   errorsCount: number;
   warningsCount: number;
+  infoCount: number;
+  filesCount: number;
+  elapsed?: string;
   issues: SlopIssue[];
   rawOutput?: string;
+  targetDir: string;
   timestamp: string;
 }
 
@@ -39,29 +48,28 @@ export class SlopScanner {
     const command = `${baseCmd} scan --json`;
 
     if (onProgress) {
-      onProgress('Запуск сканирования AI Slop...');
+      onProgress(`Запуск сканирования в: ${targetDir}`);
     }
 
     return new Promise((resolve) => {
-      exec(command, { cwd: targetDir, maxBuffer: 10 * 1024 * 1024 }, (error, stdout, stderr) => {
+      exec(command, { cwd: targetDir, maxBuffer: 15 * 1024 * 1024 }, (error, stdout, stderr) => {
+        const rawOutput = (stdout || '') + '\n' + (stderr || '');
         let result: SlopScanResult;
         
         try {
-          const rawText = stdout.trim() || stderr.trim();
-          // Find json block if surrounded by non-json logs
-          const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+          // Extract JSON block from output
+          const jsonMatch = stdout.trim().match(/\{[\s\S]*\}/) || stderr.trim().match(/\{[\s\S]*\}/);
           if (jsonMatch) {
             const parsed = JSON.parse(jsonMatch[0]);
-            result = this.normalizeResult(parsed, targetDir, rawText);
+            result = this.normalizeResult(parsed, targetDir, rawOutput);
           } else {
-            // Fallback parsing if stdout is plain text or json parsing fails
-            result = this.parsePlainTextOutput(stdout + '\n' + stderr, targetDir);
+            result = this.parsePlainTextOutput(rawOutput, targetDir);
           }
         } catch (e) {
-          result = this.parsePlainTextOutput(stdout + '\n' + stderr, targetDir);
+          result = this.parsePlainTextOutput(rawOutput, targetDir);
         }
 
-        this.updateDiagnostics(result, targetDir);
+        this.updateDiagnostics(result);
         resolve(result);
       });
     });
@@ -77,7 +85,7 @@ export class SlopScanner {
     }
 
     return new Promise((resolve) => {
-      exec(command, { cwd: targetDir }, (error, stdout, stderr) => {
+      exec(command, { cwd: targetDir, maxBuffer: 10 * 1024 * 1024 }, (error, stdout, stderr) => {
         if (error) {
           resolve({ success: false, message: stderr || stdout || error.message });
         } else {
@@ -90,43 +98,68 @@ export class SlopScanner {
   private normalizeResult(parsed: any, targetDir: string, rawOutput: string): SlopScanResult {
     const issues: SlopIssue[] = [];
     
-    // Check common JSON schemas returned by aislop
-    const rawIssues = parsed.issues || parsed.findings || parsed.violations || parsed.results || [];
+    // Support aislop's standard JSON schema field: "diagnostics"
+    const rawDiagnostics = parsed.diagnostics || parsed.issues || parsed.findings || parsed.results || [];
     
     let errorCnt = 0;
     let warnCnt = 0;
+    let infoCnt = 0;
 
-    for (let idx = 0; idx < rawIssues.length; idx++) {
-      const item = rawIssues[idx];
-      const filePath = item.file || item.filename || item.path || 'unknown';
+    for (let idx = 0; idx < rawDiagnostics.length; idx++) {
+      const item = rawDiagnostics[idx];
+      const filePath = item.filePath || item.file || item.path || 'unknown';
       const absPath = path.isAbsolute(filePath) ? filePath : path.join(targetDir, filePath);
-      const severity = item.severity === 'error' ? 'error' : item.severity === 'info' ? 'info' : 'warning';
+      const relPath = path.isAbsolute(filePath) ? path.relative(targetDir, filePath) : filePath;
       
-      if (severity === 'error') errorCnt++;
-      else warnCnt++;
+      const sevStr = (item.severity || 'warning').toLowerCase();
+      let severity: 'error' | 'warning' | 'info' = 'warning';
+      if (sevStr === 'error') {
+        severity = 'error';
+        errorCnt++;
+      } else if (sevStr === 'info') {
+        severity = 'info';
+        infoCnt++;
+      } else {
+        severity = 'warning';
+        warnCnt++;
+      }
 
       issues.push({
         id: `issue-${idx}-${Date.now()}`,
         file: absPath,
-        line: typeof item.line === 'number' ? item.line : (item.lineNumber || 1),
-        column: typeof item.column === 'number' ? item.column : 1,
-        rule: item.rule || item.ruleId || item.code || 'AI Slop Violation',
-        message: item.message || item.description || item.reason || 'Обнаружен фрагмент AI Slop',
+        relFile: relPath,
+        line: typeof item.line === 'number' && item.line > 0 ? item.line : 1,
+        column: typeof item.column === 'number' && item.column > 0 ? item.column : 1,
+        rule: item.rule || item.ruleId || 'AI Slop Rule',
+        engine: item.engine || item.category || 'ai-slop',
+        category: item.category || item.engine || 'AI Slop',
+        message: item.message || item.description || 'Обнаружен фрагмент AI Slop',
+        help: item.help,
+        detail: item.detail,
         severity,
-        snippet: item.snippet || item.context
+        fixable: Boolean(item.fixable),
+        snippet: item.snippet
       });
     }
 
     const score = typeof parsed.score === 'number' ? parsed.score : (issues.length === 0 ? 100 : Math.max(0, 100 - issues.length * 5));
+    const label = parsed.label || (score >= 90 ? 'Healthy' : score >= 70 ? 'Needs Attention' : 'Slop Alert');
+    const summary = parsed.summary || {};
+    const filesCount = typeof summary.files === 'number' ? summary.files : new Set(issues.map(i => i.file)).size;
 
     return {
       score,
+      label,
       passed: score >= 80 && errorCnt === 0,
       totalIssues: issues.length,
       errorsCount: errorCnt,
       warningsCount: warnCnt,
+      infoCount: infoCnt,
+      filesCount,
+      elapsed: summary.elapsed || undefined,
       issues,
       rawOutput,
+      targetDir,
       timestamp: new Date().toLocaleTimeString()
     };
   }
@@ -136,7 +169,6 @@ export class SlopScanner {
     const lines = text.split('\n');
     let idx = 0;
 
-    // Line regex match for file:line:col or file:line
     const lineRegex = /(?:^|\s)([\w\-.\\/]+):(\d+)(?::(\d+))?[:\s]+(?:\[(.*?)\])?\s*(.*)/;
 
     for (const line of lines) {
@@ -147,17 +179,21 @@ export class SlopScanner {
           const absPath = path.isAbsolute(fileRel) ? fileRel : path.join(targetDir, fileRel);
           const lineNum = parseInt(match[2], 10);
           const colNum = match[3] ? parseInt(match[3], 10) : 1;
-          const rule = match[4] || 'AI Slop Rule';
+          const rule = match[4] || 'ai-slop';
           const msg = match[5] || line.trim();
 
           issues.push({
             id: `issue-${idx++}-${Date.now()}`,
             file: absPath,
+            relFile: fileRel,
             line: lineNum,
             column: colNum,
             rule,
+            engine: 'ai-slop',
+            category: 'AI Slop',
             message: msg,
-            severity: 'warning'
+            severity: 'warning',
+            fixable: false
           });
         }
       }
@@ -167,33 +203,40 @@ export class SlopScanner {
 
     return {
       score,
+      label: score >= 80 ? 'Healthy' : 'Needs Attention',
       passed: issues.length === 0,
       totalIssues: issues.length,
       errorsCount: 0,
       warningsCount: issues.length,
+      infoCount: 0,
+      filesCount: new Set(issues.map(i => i.file)).size,
       issues,
       rawOutput: text,
+      targetDir,
       timestamp: new Date().toLocaleTimeString()
     };
   }
 
-  public updateDiagnostics(result: SlopScanResult, targetDir: string) {
+  public updateDiagnostics(result: SlopScanResult) {
     this.diagnosticCollection.clear();
     const map = new Map<string, vscode.Diagnostic[]>();
 
     for (const issue of result.issues) {
       const uri = vscode.Uri.file(issue.file);
       const line = Math.max(0, issue.line - 1);
-      const col = Math.max(0, (issue.column || 1) - 1);
+      const col = Math.max(0, issue.column - 1);
       const range = new vscode.Range(line, col, line, col + 100);
 
-      const severity = issue.severity === 'error' 
-        ? vscode.DiagnosticSeverity.Error 
-        : vscode.DiagnosticSeverity.Warning;
+      let severity = vscode.DiagnosticSeverity.Warning;
+      if (issue.severity === 'error') {
+        severity = vscode.DiagnosticSeverity.Error;
+      } else if (issue.severity === 'info') {
+        severity = vscode.DiagnosticSeverity.Information;
+      }
 
       const diagnostic = new vscode.Diagnostic(
         range,
-        `[AI Slop] ${issue.rule}: ${issue.message}`,
+        `[AI Slop] ${issue.rule}: ${issue.message}${issue.help ? ` (${issue.help})` : ''}`,
         severity
       );
       diagnostic.source = '0x AI Slop';

@@ -11,7 +11,7 @@ export function activate(context: vscode.ExtensionContext) {
   const scanner = new SlopScanner(diagnosticCollection);
   const sidebarProvider = new AiSlopSidebarProvider(context.extensionUri, scanner);
 
-  // Register Webview View
+  // Register Webview View Provider
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
       AiSlopSidebarProvider.viewType,
@@ -23,7 +23,7 @@ export function activate(context: vscode.ExtensionContext) {
   const statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.command = '0xAiSlop.scan';
   statusBarItem.text = '$(shield) AI Slop: Scan';
-  statusBarItem.tooltip = 'Кликните для сканирования проекта на AI Slop';
+  statusBarItem.tooltip = 'Кликните для сканирования выбранного проекта на AI Slop';
   statusBarItem.show();
   context.subscriptions.push(statusBarItem);
 
@@ -38,11 +38,15 @@ export function activate(context: vscode.ExtensionContext) {
     await sidebarProvider.executeFix();
   });
 
+  const selectFolderCmd = vscode.commands.registerCommand('0xAiSlop.selectFolder', async () => {
+    await sidebarProvider.promptUserForFolder();
+  });
+
   const openPanelCmd = vscode.commands.registerCommand('0xAiSlop.openPanel', () => {
     vscode.commands.executeCommand('workbench.view.extension.0x-ai-slop-container');
   });
 
-  context.subscriptions.push(scanCmd, fixCmd, openPanelCmd);
+  context.subscriptions.push(scanCmd, fixCmd, selectFolderCmd, openPanelCmd);
 
   // Auto-scan on save if enabled in config
   context.subscriptions.push(
