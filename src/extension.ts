@@ -3,15 +3,12 @@ import { SlopScanner } from './scanner';
 import { AiSlopSidebarProvider } from './sidebarProvider';
 
 export function activate(context: vscode.ExtensionContext) {
-  // Create Diagnostic Collection for inline problem squigglies
   const diagnosticCollection = vscode.languages.createDiagnosticCollection('0xAiSlop');
   context.subscriptions.push(diagnosticCollection);
 
-  // Instantiate Scanner & Sidebar Provider
   const scanner = new SlopScanner(diagnosticCollection);
   const sidebarProvider = new AiSlopSidebarProvider(context.extensionUri, scanner);
 
-  // Register Webview View Provider
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
       AiSlopSidebarProvider.viewType,
@@ -19,7 +16,6 @@ export function activate(context: vscode.ExtensionContext) {
     )
   );
 
-  // Create Status Bar Item
   const statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.command = '0xAiSlop.scan';
   statusBarItem.text = '$(shield) AI Slop: Scan';
@@ -27,7 +23,6 @@ export function activate(context: vscode.ExtensionContext) {
   statusBarItem.show();
   context.subscriptions.push(statusBarItem);
 
-  // Commands
   const scanCmd = vscode.commands.registerCommand('0xAiSlop.scan', async () => {
     statusBarItem.text = '$(sync~spin) AI Slop: Сканирование...';
     await sidebarProvider.executeScan();
@@ -44,17 +39,16 @@ export function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(scanCmd, selectFolderCmd, openPanelCmd);
 
-  // Auto-scan on save if enabled in config
   context.subscriptions.push(
-    vscode.workspace.onDidSaveTextDocument((doc) => {
+    vscode.workspace.onDidSaveTextDocument(() => {
       const config = vscode.workspace.getConfiguration('0xAiSlop');
       if (config.get<boolean>('autoScanOnSave')) {
         vscode.commands.executeCommand('0xAiSlop.scan');
       }
     })
   );
-
-  console.log('0x AI Slop Inspector активирован!');
 }
 
-export function deactivate() {}
+export function deactivate(): void {
+  // Cleanup resources when extension is deactivated
+}

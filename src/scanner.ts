@@ -57,7 +57,6 @@ export class SlopScanner {
         let result: SlopScanResult;
         
         try {
-          // Extract JSON block from output
           const jsonMatch = stdout.trim().match(/\{[\s\S]*\}/) || stderr.trim().match(/\{[\s\S]*\}/);
           if (jsonMatch) {
             const parsed = JSON.parse(jsonMatch[0]);
