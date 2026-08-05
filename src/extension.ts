@@ -34,10 +34,6 @@ export function activate(context: vscode.ExtensionContext) {
     statusBarItem.text = '$(shield) AI Slop: Scan';
   });
 
-  const fixCmd = vscode.commands.registerCommand('0xAiSlop.fix', async () => {
-    await sidebarProvider.executeFix();
-  });
-
   const selectFolderCmd = vscode.commands.registerCommand('0xAiSlop.selectFolder', async () => {
     await sidebarProvider.promptUserForFolder();
   });
@@ -46,7 +42,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.executeCommand('workbench.view.extension.0x-ai-slop-container');
   });
 
-  context.subscriptions.push(scanCmd, fixCmd, selectFolderCmd, openPanelCmd);
+  context.subscriptions.push(scanCmd, selectFolderCmd, openPanelCmd);
 
   // Auto-scan on save if enabled in config
   context.subscriptions.push(

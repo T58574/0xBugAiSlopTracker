@@ -1,6 +1,5 @@
 import * as vscode from 'vscode';
 import { SlopScanner, SlopScanResult, SlopIssue } from './scanner';
-import * as path from 'path';
 
 export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = '0x-ai-slop-sidebar';
@@ -14,7 +13,6 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
     scanner: SlopScanner
   ) {
     this._scanner = scanner;
-    // Set initial target folder to first workspace folder if open
     if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
       this._currentTargetDir = vscode.workspace.workspaceFolders[0].uri.fsPath;
     }
@@ -34,7 +32,6 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
 
     webviewView.webview.html = this._getHtmlForWebview(webviewView.webview);
 
-    // Send initial workspace folders to webview
     this.sendWorkspaceFoldersToWebview();
 
     webviewView.webview.onDidReceiveMessage(async (data) => {
@@ -57,15 +54,8 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
           await this.executeScan();
           break;
         }
-        case 'triggerFix': {
-          if (data.targetDir) {
-            this._currentTargetDir = data.targetDir;
-          }
-          await this.executeFix();
-          break;
-        }
         case 'openFile': {
-          if (data.file && data.line) {
+          if (data.file && typeof data.line === 'number') {
             this.openFileAtLine(data.file, data.line);
           }
           break;
@@ -74,6 +64,10 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
           if (data.issue) {
             this.copyAiPromptForIssue(data.issue);
           }
+          break;
+        }
+        case 'copyAllAiPrompt': {
+          this.copyAllAiPrompt();
           break;
         }
       }
@@ -142,21 +136,6 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
     );
   }
 
-  public async executeFix() {
-    if (!this._currentTargetDir) return;
-
-    this.sendStateToWebview({ status: 'fixing', targetDir: this._currentTargetDir });
-
-    const fixRes = await this._scanner.runFix(this._currentTargetDir);
-    if (fixRes.success) {
-      vscode.window.showInformationMessage('0x AI Slop: Авто-исправления применены! Запуск повторной проверки...');
-      await this.executeScan();
-    } else {
-      vscode.window.showErrorMessage(`0x AI Slop Авто-фикс: ${fixRes.message}`);
-      this.sendStateToWebview({ status: 'idle', targetDir: this._currentTargetDir });
-    }
-  }
-
   private openFileAtLine(filePath: string, lineNumber: number) {
     const uri = vscode.Uri.file(filePath);
     vscode.workspace.openTextDocument(uri).then(doc => {
@@ -172,16 +151,49 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
   }
 
   private copyAiPromptForIssue(issue: SlopIssue) {
+    const relFile = issue.relFile || issue.file;
     const prompt = `Пожалуйста, исправи проблему AI Slop в проекте:\n\n` +
-      `- Файл: \`${issue.relFile || issue.file}\` (строка ${issue.line})\n` +
+      `- Файл: \`${relFile}\` (строка ${issue.line}:${issue.column})\n` +
       `- Правило: \`${issue.rule}\` (${issue.category})\n` +
       `- Описание: ${issue.message}\n` +
       (issue.help ? `- Рекомендация: ${issue.help}\n` : '') +
       (issue.detail ? `- Детали: ${issue.detail}\n` : '') +
-      `Сделай код чистым, убери избыточные комментарии, проглоченные исключения и прочий AI Slop.`;
+      `\nОчисти код в указанном месте от AI Slop и убедись, что функционал сохраняется.`;
 
-    vscode.env.clipboard.writeText(prompt);
-    vscode.window.showInformationMessage('📋 AI Промпт скопирован в буфер обмена!');
+    vscode.env.clipboard.writeText(prompt).then(() => {
+      vscode.window.showInformationMessage(`📋 Промпт для файла ${relFile}:${issue.line} скопирован в буфер обмена!`);
+    });
+  }
+
+  private copyAllAiPrompt() {
+    if (!this._lastResult || !this._lastResult.issues || this._lastResult.issues.length === 0) {
+      vscode.window.showWarningMessage('Нет обнаруженных проблем для копирования.');
+      return;
+    }
+
+    const res = this._lastResult;
+    let prompt = `Пожалуйста, исправи все обнаруженные проблемы AI Slop в проекте.\n\n`;
+    prompt += `📊 **Здоровье проекта:** ${res.score}/100 (${res.label || 'Качество'})\n`;
+    prompt += `⚠️ **Всего замечаний:** ${res.totalIssues} (Ошибок: ${res.errorsCount}, Варнингов: ${res.warningsCount}, Инфо: ${res.infoCount})\n\n`;
+    prompt += `### 📜 Список проблем по файлам:\n\n`;
+
+    res.issues.forEach((issue, idx) => {
+      const relFile = issue.relFile || issue.file;
+      prompt += `${idx + 1}. \`${relFile}\` (строка ${issue.line}:${issue.column})\n`;
+      prompt += `   - **Правило:** \`${issue.rule}\` [${issue.severity.toUpperCase()}]\n`;
+      prompt += `   - **Сообщение:** ${issue.message}\n`;
+      if (issue.help) prompt += `   - **Рекомендация:** ${issue.help}\n`;
+      prompt += `\n`;
+    });
+
+    prompt += `### 🎯 Инструкция для ИИ:\n`;
+    prompt += `1. Открой указанные файлы и строки.\n`;
+    prompt += `2. Удали избыточные комментарии, перепиши проглоченные исключения, убери нетипизированный \`as any\` и мертвый код.\n`;
+    prompt += `3. Сохрани исходную логику работы проекта.`;
+
+    vscode.env.clipboard.writeText(prompt).then(() => {
+      vscode.window.showInformationMessage(`📋 Промпт со всеми ${res.totalIssues} проблемами скопирован в буфер обмена!`);
+    });
   }
 
   private sendWorkspaceFoldersToWebview() {
@@ -208,7 +220,7 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private sendStateToWebview(stateObj: { status?: 'idle' | 'scanning' | 'fixing'; targetDir?: string }) {
+  private sendStateToWebview(stateObj: { status?: 'idle' | 'scanning'; targetDir?: string }) {
     if (this._view) {
       this._view.webview.postMessage({
         type: 'updateState',
@@ -279,7 +291,6 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
       letter-spacing: 0.5px;
     }
 
-    /* Target Directory Selector */
     .dir-picker {
       display: flex;
       flex-direction: column;
@@ -325,7 +336,6 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
       background: var(--btn-sec-hover);
     }
 
-    /* Main Scan Button */
     .btn-primary {
       width: 100%;
       padding: 8px 12px;
@@ -351,7 +361,6 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
       cursor: not-allowed;
     }
 
-    /* Score & Summary Card */
     .summary-card {
       background: var(--bg-card);
       border: 1px solid var(--border);
@@ -402,7 +411,27 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
     .stat-warn { color: var(--warn-fg); font-weight: 600; }
     .stat-info { color: var(--info-fg); font-weight: 600; }
 
-    /* Filter Tabs */
+    .master-prompt-btn {
+      width: 100%;
+      padding: 6px 10px;
+      background: var(--btn-bg);
+      color: var(--btn-fg);
+      border: none;
+      border-radius: 2px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      margin-top: 4px;
+    }
+
+    .master-prompt-btn:hover {
+      background: var(--btn-hover);
+    }
+
     .tabs-bar {
       display: flex;
       gap: 4px;
@@ -426,7 +455,6 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
       border-bottom-color: var(--btn-bg);
     }
 
-    /* Issues List */
     .issues-list {
       display: flex;
       flex-direction: column;
@@ -525,7 +553,7 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
 </head>
 <body>
 
-  <!-- Directory / Project Selector Section -->
+  <!-- Directory Selector -->
   <div class="section">
     <div class="section-title">🎯 Проект для проверки</div>
     <div class="dir-picker">
@@ -540,7 +568,7 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
     </div>
   </div>
 
-  <!-- Primary Scan Action -->
+  <!-- Primary Scan Button -->
   <button id="scanBtn" class="btn-primary">
     <span>⚡ Сканировать Проект</span>
   </button>
@@ -558,6 +586,11 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
       <div class="stat-item">📁 <span id="filesCnt">0</span> файлов</div>
       <div class="stat-item" id="elapsedItem">⏱️ <span id="elapsedVal"></span></div>
     </div>
+
+    <!-- Master Prompt Button for All Issues -->
+    <button id="copyAllPromptBtn" class="master-prompt-btn">
+      <span>🤖 Скопировать Промпт для ИИ (Все ошибки)</span>
+    </button>
   </div>
 
   <!-- Filter Tabs -->
@@ -577,9 +610,6 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
 
   <!-- Footer Actions -->
   <div id="footerActions" class="footer-actions" style="display: none;">
-    <button id="fixBtn" class="btn-secondary">
-      <span>🪄 Авто-исправление (npx aislop --fix)</span>
-    </button>
     <button id="toggleRawBtn" class="btn-secondary" onclick="toggleRawOutput()">
       <span>📋 Показать логи CLI (Raw Log)</span>
     </button>
@@ -606,8 +636,8 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
       vscode.postMessage({ type: 'triggerScan', targetDir: selectedDir });
     });
 
-    document.getElementById('fixBtn').addEventListener('click', () => {
-      vscode.postMessage({ type: 'triggerFix', targetDir: selectedDir });
+    document.getElementById('copyAllPromptBtn').addEventListener('click', () => {
+      vscode.postMessage({ type: 'copyAllAiPrompt' });
     });
 
     window.addEventListener('message', event => {
@@ -628,9 +658,6 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
             const btn = document.getElementById('scanBtn');
             btn.classList.add('disabled');
             btn.innerHTML = '<span>⏳ Сканирование...</span>';
-          } else if (msg.status === 'fixing') {
-            const btn = document.getElementById('fixBtn');
-            btn.innerHTML = '<span>⏳ Исправление...</span>';
           } else if (msg.status === 'idle') {
             resetButtons();
           }
@@ -652,9 +679,6 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
       const btn = document.getElementById('scanBtn');
       btn.classList.remove('disabled');
       btn.innerHTML = '<span>⚡ Сканировать Проект</span>';
-
-      const fixBtn = document.getElementById('fixBtn');
-      fixBtn.innerHTML = '<span>🪄 Авто-исправление (npx aislop --fix)</span>';
     }
 
     function renderFolderSelect() {
@@ -747,24 +771,49 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
         const card = document.createElement('div');
         card.className = 'issue-card';
 
+        const openBtn = document.createElement('button');
+        openBtn.className = 'btn-secondary';
+        openBtn.style.padding = '2px 6px';
+        openBtn.style.fontSize = '10px';
+        openBtn.innerText = '📍 Перейти к коду';
+        openBtn.onclick = () => {
+          vscode.postMessage({ type: 'openFile', file: issue.file, line: issue.line });
+        };
+
+        const copyBtn = document.createElement('button');
+        copyBtn.className = 'btn-secondary';
+        copyBtn.style.padding = '2px 6px';
+        copyBtn.style.fontSize = '10px';
+        copyBtn.innerText = '🤖 Скопировать Промпт';
+        copyBtn.onclick = () => {
+          vscode.postMessage({ type: 'copyAiPrompt', issue: issue });
+        };
+
+        const actionsDiv = document.createElement('div');
+        actionsDiv.className = 'issue-actions';
+        actionsDiv.appendChild(openBtn);
+        actionsDiv.appendChild(copyBtn);
+
         card.innerHTML = \`
           <div class="issue-top">
             <span class="issue-tag \${issue.severity}">\${escapeHtml(issue.rule)}</span>
-            <span class="issue-path" onclick="openFile('\${escapeJs(issue.file)}', \${issue.line})" title="\${escapeHtml(issue.file)}">
+            <span class="issue-path" title="\${escapeHtml(issue.file)}">
               \${escapeHtml(issue.relFile || issue.file)}:\${issue.line}
             </span>
           </div>
           <div class="issue-msg">\${escapeHtml(issue.message)}</div>
           \${issue.help ? \`<div class="issue-help">💡 \${escapeHtml(issue.help)}</div>\` : ''}
-          <div class="issue-actions">
-            <button class="btn-secondary" style="padding: 2px 6px; font-size: 10px;" onclick="openFile('\${escapeJs(issue.file)}', \${issue.line})">
-              📍 Перейти к коду
-            </button>
-            <button class="btn-secondary" style="padding: 2px 6px; font-size: 10px;" onclick="copyPrompt(\${escapeJs(JSON.stringify(issue))})">
-              🤖 Скопировать Промпт
-            </button>
-          </div>
         \`;
+
+        // Attach path click listener safely
+        const pathSpan = card.querySelector('.issue-path');
+        if (pathSpan) {
+          pathSpan.onclick = () => {
+            vscode.postMessage({ type: 'openFile', file: issue.file, line: issue.line });
+          };
+        }
+
+        card.appendChild(actionsDiv);
         container.appendChild(card);
       });
     }
@@ -781,24 +830,12 @@ export class AiSlopSidebarProvider implements vscode.WebviewViewProvider {
       }
     }
 
-    function openFile(file, line) {
-      vscode.postMessage({ type: 'openFile', file, line });
-    }
-
-    function copyPrompt(issue) {
-      vscode.postMessage({ type: 'copyAiPrompt', issue });
-    }
-
     function escapeHtml(str) {
       return String(str || '')
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
-    }
-
-    function escapeJs(str) {
-      return String(str || '').replace(/'/g, "\\\\'");
     }
   </script>
 </body>

@@ -34,10 +34,10 @@
         "icon": "$(play)"
       },
       {
-        "command": "0xAiSlop.fix",
-        "title": "0x AI Slop: Автоматически исправить ошибки",
+        "command": "0xAiSlop.selectFolder",
+        "title": "0x AI Slop: Выбрать папку проекта",
         "category": "0x AI Slop",
-        "icon": "$(wand)"
+        "icon": "$(folder)"
       },
       {
         "command": "0xAiSlop.openPanel",
@@ -76,7 +76,7 @@
           "command": "0xAiSlop.scan"
         },
         {
-          "command": "0xAiSlop.fix"
+          "command": "0xAiSlop.selectFolder"
         },
         {
           "command": "0xAiSlop.openPanel"
