@@ -1,0 +1,114 @@
+{
+  "name": "0x-ai-slop-inspector",
+  "displayName": "0x AI Slop Inspector & Task Tracker",
+  "description": "One-click AI Slop code quality auditor, linter & bug tracker for VS Code powered by aislop",
+  "version": "1.0.0",
+  "publisher": "antigravity",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Linters",
+    "Testing",
+    "Other"
+  ],
+  "keywords": [
+    "ai-slop",
+    "aislop",
+    "linter",
+    "code-quality",
+    "bug-tracker",
+    "copilot",
+    "code-audit"
+  ],
+  "activationEvents": [
+    "*"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "0xAiSlop.scan",
+        "title": "0x AI Slop: Сканировать проект",
+        "category": "0x AI Slop",
+        "icon": "$(play)"
+      },
+      {
+        "command": "0xAiSlop.fix",
+        "title": "0x AI Slop: Автоматически исправить ошибки",
+        "category": "0x AI Slop",
+        "icon": "$(wand)"
+      },
+      {
+        "command": "0xAiSlop.openPanel",
+        "title": "0x AI Slop: Открыть инспектор",
+        "category": "0x AI Slop",
+        "icon": "$(layout-sidebar-left)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "0x-ai-slop-container",
+          "title": "AI Slop Inspector",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "0x-ai-slop-container": [
+        {
+          "type": "webview",
+          "id": "0x-ai-slop-sidebar",
+          "name": "AI Slop Tracker"
+        }
+      ]
+    },
+    "menus": {
+      "editor/title": [
+        {
+          "command": "0xAiSlop.scan",
+          "group": "navigation@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "0xAiSlop.scan"
+        },
+        {
+          "command": "0xAiSlop.fix"
+        },
+        {
+          "command": "0xAiSlop.openPanel"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "0x AI Slop Inspector",
+      "properties": {
+        "0xAiSlop.cliCommand": {
+          "type": "string",
+          "default": "npx -y aislop@latest",
+          "description": "Команда для запуска CLI aislop"
+        },
+        "0xAiSlop.autoScanOnSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "Автоматически запускать сканирование при сохранении файла"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "npx --no-install tsc -p ./",
+    "watch": "npx --no-install tsc -watch -p ./",
+    "package": "npx @vscode/vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^18.19.0",
+    "@types/vscode": "^1.75.0",
+    "@vscode/vsce": "^2.32.0",
+    "typescript": "^5.3.3"
+  }
+}

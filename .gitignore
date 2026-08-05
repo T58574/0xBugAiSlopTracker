@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+
+# Compilation Output
+out/
+
+# Extension Packages
+*.vsix
+
+# Logs & Temporary files
+*.log
+.vscode-test/
+.DS_Store
+Thumbs.db
